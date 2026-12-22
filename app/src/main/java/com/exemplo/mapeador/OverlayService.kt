@@ -31,19 +31,23 @@ import kotlin.math.abs
 /** Botão flutuante e editor desenhados por cima do jogo. */
 class OverlayService : Service() {
 
-    private class Item(var code: Int, val isStick: Boolean) {
-        var isView = false
-        var sensX = 1f
-        var sensY = 1f
-    }
+    private class Item(var code: Int, val isStick: Boolean)
+
+    /** Botão de visão do editor: círculo central, sensibilidade e área de mira. */
+    private class Vision(
+        val widget: FrameLayout, val area: View,
+        var sensX: Float, var sensY: Float, var code: Int
+    )
 
     private lateinit var windows: WindowManager
     private val main = Handler(Looper.getMainLooper())
     private var injector: IInjector? = null
     private var bubble: TextView? = null
     private var editor: FrameLayout? = null
-    private var waiting: TextView? = null // botão esperando uma tecla
-    private var panel: LinearLayout? = null // ajustes da visão
+    private var waiting: ((Int) -> Unit)? = null // quem espera uma tecla
+    private var cancelWait: (() -> Unit)? = null
+    private var menu: LinearLayout? = null
+    private var vision: Vision? = null
 
     private val prefs by lazy { getSharedPreferences("mapa", MODE_PRIVATE) }
     private val dp by lazy { resources.displayMetrics.density }
@@ -58,19 +62,9 @@ class OverlayService : Service() {
     private val keyListener = object : IKeyListener.Stub() {
         override fun onKey(code: Int) {
             main.post {
-                val view = waiting ?: return@post
-                val item = view.tag as? Item
-                if (item == null) {
-                    // campo "tecla da visão" no painel
-                    (view.tag as Pair<*, *>).let { (target, _) ->
-                        (target as Item).code = code
-                        view.text = "Tecla: ${Mapping.name(code)}"
-                    }
-                } else {
-                    item.code = code
-                    view.text = Mapping.name(code)
-                }
+                waiting?.invoke(code)
                 waiting = null
+                cancelWait = null
             }
         }
 
@@ -190,111 +184,216 @@ class OverlayService : Service() {
         bubble = view
     }
 
+    private fun px(value: Int) = (value * dp).toInt()
+
+    private fun box(fill: Int, border: Int, radius: Int = 10) = GradientDrawable().apply {
+        setColor(fill)
+        setStroke(px(1), border)
+        cornerRadius = px(radius).toFloat()
+    }
+
+    private fun chip(text: String, run: () -> Unit) = TextView(this).apply {
+        this.text = text
+        setTextColor(Color.WHITE)
+        textSize = 14f
+        gravity = Gravity.CENTER
+        setPadding(px(14), px(10), px(14), px(10))
+        background = box(PANEL, ACCENT)
+        setOnClickListener { run() }
+    }
+
+    private fun column() = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = box(PANEL, ACCENT, 14)
+        setPadding(px(8), px(8), px(8), px(8))
+    }
+
+    private fun waitFor(prompt: TextView, show: (Int) -> String, current: Int, set: (Int) -> Unit) {
+        cancelWait?.invoke()
+        prompt.text = "..."
+        cancelWait = { prompt.text = show(current) }
+        waiting = { code -> set(code); prompt.text = show(code) }
+    }
+
+    private fun closeMenu(root: FrameLayout) {
+        menu?.let { root.removeView(it) }
+        menu = null
+    }
+
+    private fun openMenu(root: FrameLayout, options: List<Pair<String, () -> Unit>>) {
+        closeMenu(root)
+        val list = column()
+        options.forEach { (text, run) ->
+            list.addView(chip(text) { closeMenu(root); run() }, LinearLayout.LayoutParams(px(200), -2))
+        }
+        root.addView(list, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            topMargin = px(64)
+        })
+        menu = list
+    }
+
     private fun openEditor() {
         injector?.stop()
         bubble?.let { windows.removeView(it) }
         bubble = null
 
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.argb(110, 0, 0, 0)) }
-        val bar = LinearLayout(this)
-        fun action(text: String, run: () -> Unit) =
-            bar.addView(Button(this).apply { this.text = text; setOnClickListener { run() } })
-        action("+ Tecla") { addKey(root, 0, root.width / 2f, root.height / 2f) }
-        action("+ WASD") {
-            if ((0 until root.childCount).none { (root.getChildAt(it).tag as? Item)?.isStick == true }) {
-                addStick(root, root.width / 4f, root.height * 0.65f)
-            }
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.argb(90, 0, 0, 0)) }
+        val bar = LinearLayout(this).apply {
+            background = box(PANEL, ACCENT, 16)
+            setPadding(px(6), px(6), px(6), px(6))
         }
-        action("+ Visão") {
-            if ((0 until root.childCount).none { (root.getChildAt(it).tag as? Item)?.isView == true }) {
-                addView(root, root.width * 0.7f, root.height / 2f, 1f, 1f, 56) // 56 = ALT
-            }
+        fun action(text: String, run: () -> Unit) = bar.addView(
+            chip(text, run), LinearLayout.LayoutParams(-2, -2).apply { setMargins(px(3), 0, px(3), 0) }
+        )
+        action("⏏ SAIR") { closeEditor(root, save = false) }
+        action("＋ ADICIONAR") {
+            openMenu(root, listOf(
+                "Tecla" to { addKey(root, 0, root.width / 2f, root.height / 2f) },
+                "WASD" to {
+                    if ((0 until root.childCount).none { (root.getChildAt(it).tag as? Item)?.isStick == true }) {
+                        addStick(root, root.width / 4f, root.height * 0.65f)
+                    }
+                },
+                "Visão (mouse)" to {
+                    if (vision == null) addVision(root, root.width * 0.7f, root.height / 2f, 1f, 1f, 56)
+                }
+            ))
         }
-        action("Jogar") { closeEditor(root) }
+        action("✔ SALVAR") { closeEditor(root, save = true) }
+        action("☰ BACKUP") {
+            openMenu(root, listOf(
+                "Guardar cópia" to {
+                    prefs.edit().putString("backup", collect(root).serialize()).apply()
+                    toast("Cópia guardada")
+                },
+                "Restaurar cópia" to {
+                    val copy = prefs.getString("backup", null)
+                    if (copy == null) toast("Nenhuma cópia guardada")
+                    else load(root, Mapping.parse(copy))
+                }
+            ))
+        }
         root.addView(bar, FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
 
         windows.addView(root, params(-1, -1))
         editor = root
+        root.post { load(root, Mapping.parse(prefs.getString("atual", "")!!)) }
+    }
 
-        root.post {
-            val origin = IntArray(2).also { root.getLocationOnScreen(it) }
-            val saved = Mapping.parse(prefs.getString("atual", "")!!)
-            saved.keys.forEach { addKey(root, it.code, it.x - origin[0], it.y - origin[1]) }
-            saved.stick?.let { addStick(root, it.x - origin[0], it.y - origin[1]) }
-            saved.view?.let {
-                addView(root, it.x - origin[0], it.y - origin[1], it.sensX, it.sensY, it.code)
+    /** Desenha um mapa no editor, substituindo o que estiver lá. */
+    private fun load(root: FrameLayout, map: Mapping) {
+        for (i in root.childCount - 1 downTo 0) {
+            if (root.getChildAt(i).tag is Item) root.removeViewAt(i)
+        }
+        removeVision(root)
+        val origin = IntArray(2).also { root.getLocationOnScreen(it) }
+        map.keys.forEach { addKey(root, it.code, it.x - origin[0], it.y - origin[1]) }
+        map.stick?.let { addStick(root, it.x - origin[0], it.y - origin[1]) }
+        map.view?.let {
+            addVision(root, it.x - origin[0], it.y - origin[1], it.sensX, it.sensY, it.code)
+        }
+    }
+
+    private fun range(root: View) = minOf(root.width, root.height) * 0.35f
+
+    private fun removeVision(root: FrameLayout) {
+        vision?.let { root.removeView(it.widget); root.removeView(it.area) }
+        vision = null
+        waiting = null
+        cancelWait = null
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun addVision(root: FrameLayout, x: Float, y: Float, sx: Float, sy: Float, code: Int) {
+        val range = range(root).toInt()
+        val area = View(this).apply {
+            background = GradientDrawable().apply {
+                setStroke(px(2), ACCENT, px(8).toFloat(), px(6).toFloat())
+                cornerRadius = px(8).toFloat()
             }
         }
+        val widget = FrameLayout(this)
+        val state = Vision(widget, area, sx, sy, code)
+
+        fun at(view: View, left: Int, top: Int, width: Int, height: Int) =
+            widget.addView(view, FrameLayout.LayoutParams(px(width), px(height)).apply {
+                leftMargin = px(left)
+                topMargin = px(top)
+            })
+
+        fun side(left: Int, name: String, get: () -> Float, set: (Float) -> Unit) {
+            val value = TextView(this).apply {
+                setTextColor(Color.WHITE)
+                textSize = 15f
+                gravity = Gravity.CENTER
+                background = box(PANEL, ACCENT, 6)
+            }
+            fun show() { value.text = "$name ${"%.2f".format(get())}" }
+            fun arrow(text: String, top: Int, step: Float) {
+                val button = chip(text) {}
+                button.setPadding(0, 0, 0, 0)
+                fun change(amount: Float) {
+                    set((Math.round((get() + amount) * 100) / 100f).coerceIn(0.05f, 20f))
+                    show()
+                }
+                button.setOnClickListener { change(step) }
+                button.setOnLongClickListener { change(step * 10); true }
+                at(button, left, top, 84, 36)
+            }
+            show()
+            arrow("︿", 42, 0.05f)
+            at(value, left, 82, 84, 36)
+            arrow("﹀", 122, -0.05f)
+        }
+        side(0, "X", { state.sensX }, { state.sensX = it })
+        side(172, "Y", { state.sensY }, { state.sensY = it })
+
+        val close = label("✕", PANEL).apply { setOnClickListener { removeVision(root) } }
+        at(close, 84, 0, 36, 36)
+        val gear = label("⚙", PANEL).apply {
+            setOnClickListener {
+                val title = chip("Tecla da mira: ${Mapping.name(state.code)}") {}
+                title.setOnClickListener {
+                    waitFor(title, { "Tecla da mira: ${Mapping.name(it)}" }, state.code) { state.code = it }
+                }
+                closeMenu(root)
+                val list = column()
+                list.addView(title)
+                list.addView(chip("Fechar") { closeMenu(root) })
+                root.addView(list, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+                menu = list
+            }
+        }
+        at(gear, 136, 0, 36, 36)
+
+        val center = label("VISÃO", Color.argb(235, 30, 22, 48)).apply { textSize = 15f }
+        at(center, 88, 60, 80, 80)
+
+        root.addView(area, 0, FrameLayout.LayoutParams(range * 2, range * 2))
+        root.addView(widget, FrameLayout.LayoutParams(px(256), px(160)))
+        // o centro do círculo é o ponto da mira
+        fun move(cx: Float, cy: Float) {
+            widget.x = cx - px(128)
+            widget.y = cy - px(100)
+            area.x = cx - range
+            area.y = cy - range
+        }
+        move(x, y)
+        drag(center,
+            onMove = { dx, dy -> move(widget.x + px(128) + dx, widget.y + px(100) + dy) },
+            onTap = {},
+            onLong = {})
+        vision = state
     }
 
     private fun addKey(root: FrameLayout, code: Int, x: Float, y: Float) {
-        val view = label(Mapping.name(code), Color.argb(200, 98, 0, 238))
-        place(root, view, Item(code, false), (56 * dp).toInt(), x, y)
+        val view = label(Mapping.name(code), Color.argb(215, 30, 22, 48))
+        place(root, view, Item(code, false), px(52), x, y)
     }
 
     private fun addStick(root: FrameLayout, x: Float, y: Float) {
-        val view = label("W\nA  S  D", Color.argb(150, 3, 140, 130))
-        place(root, view, Item(0, true), (140 * dp).toInt(), x, y)
-    }
-
-    private fun addView(root: FrameLayout, x: Float, y: Float, sx: Float, sy: Float, code: Int) {
-        val item = Item(code, false).apply { isView = true; sensX = sx; sensY = sy }
-        val view = label("VISÃO", Color.argb(210, 200, 40, 90))
-        place(root, view, item, (72 * dp).toInt(), x, y)
-    }
-
-    private fun closePanel(root: FrameLayout) {
-        panel?.let { root.removeView(it) }
-        panel = null
-        waiting = null
-    }
-
-    private fun openPanel(root: FrameLayout, target: TextView, item: Item) {
-        closePanel(root)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.argb(235, 25, 20, 40))
-            val pad = (8 * dp).toInt()
-            setPadding(pad, pad, pad, pad)
-        }
-        fun button(text: String, run: () -> Unit) = Button(this).apply {
-            this.text = text
-            setOnClickListener { run() }
-        }
-        fun row(name: String, get: () -> Float, set: (Float) -> Unit) {
-            val value = TextView(this).apply {
-                setTextColor(Color.WHITE)
-                textSize = 18f
-                gravity = Gravity.CENTER
-                minWidth = (90 * dp).toInt()
-            }
-            fun show() { value.text = "$name ${"%.1f".format(get())}" }
-            fun change(step: Float) {
-                set((Math.round((get() + step) * 10) / 10f).coerceIn(0.1f, 20f))
-                show()
-            }
-            show()
-            box.addView(LinearLayout(this).apply {
-                gravity = Gravity.CENTER
-                addView(button("−") { change(-0.1f) }.apply {
-                    setOnLongClickListener { change(-1f); true }
-                })
-                addView(value)
-                addView(button("+") { change(0.1f) }.apply {
-                    setOnLongClickListener { change(1f); true }
-                })
-            })
-        }
-        row("X", { item.sensX }, { item.sensX = it })
-        row("Y", { item.sensY }, { item.sensY = it })
-        val key = button("Tecla: ${Mapping.name(item.code)}") {}
-        key.tag = item to "tecla"
-        key.setOnClickListener { waiting = key; key.text = "Aperte a tecla..." }
-        box.addView(key)
-        box.addView(button("Remover visão") { closePanel(root); root.removeView(target) })
-        box.addView(button("OK") { closePanel(root) })
-        root.addView(box, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
-        panel = box
+        val view = label("W\nA  S  D", Color.argb(170, 30, 22, 48))
+        place(root, view, Item(0, true), px(140), x, y)
     }
 
     private fun place(root: FrameLayout, view: TextView, item: Item, size: Int, x: Float, y: Float) {
@@ -305,49 +404,60 @@ class OverlayService : Service() {
         drag(view,
             onMove = { dx, dy -> view.x += dx; view.y += dy },
             onTap = {
-                if (item.isView) {
-                    openPanel(root, view, item)
-                } else if (!item.isStick) {
-                    waiting?.let { it.text = Mapping.name((it.tag as Item).code) }
-                    waiting = view
-                    view.text = "..."
-                }
+                if (!item.isStick) waitFor(view, Mapping::name, item.code) { item.code = it }
             },
             onLong = {
-                if (waiting == view) waiting = null
+                waiting = null
+                cancelWait = null
                 root.removeView(view)
             })
     }
 
-    private fun closeEditor(root: FrameLayout) {
+    private fun center(view: View): Pair<Float, Float> {
+        val pos = IntArray(2).also { view.getLocationOnScreen(it) }
+        return pos[0] + view.width / 2f to pos[1] + view.height / 2f
+    }
+
+    private fun collect(root: FrameLayout): Mapping {
         val keys = mutableListOf<Mapping.Key>()
         var stick: Mapping.Stick? = null
-        var aim: Mapping.View? = null
-        val range = minOf(root.width, root.height) * 0.35f
-        closePanel(root)
         for (i in 0 until root.childCount) {
             val view = root.getChildAt(i)
             val item = view.tag as? Item ?: continue
-            val pos = IntArray(2).also { view.getLocationOnScreen(it) }
-            val x = pos[0] + view.width / 2f
-            val y = pos[1] + view.height / 2f
-            if (item.isView) aim = Mapping.View(x, y, item.sensX, item.sensY, item.code, range)
-            else if (item.isStick) stick = Mapping.Stick(x, y, view.width / 2f)
+            val (x, y) = center(view)
+            if (item.isStick) stick = Mapping.Stick(x, y, view.width / 2f)
             else if (item.code != 0) keys.add(Mapping.Key(item.code, x, y))
         }
-        val text = Mapping(keys, stick, aim).serialize()
-        prefs.edit().putString("atual", text).apply()
-        waiting = null
+        val aim = vision?.let {
+            val origin = IntArray(2).also { o -> root.getLocationOnScreen(o) }
+            val x = origin[0] + it.widget.x + px(128)
+            val y = origin[1] + it.widget.y + px(100)
+            Mapping.View(x, y, it.sensX, it.sensY, it.code, range(root))
+        }
+        return Mapping(keys, stick, aim)
+    }
+
+    private fun closeEditor(root: FrameLayout, save: Boolean) {
+        if (save) prefs.edit().putString("atual", collect(root).serialize()).apply()
+        removeVision(root)
+        menu = null
         windows.removeView(root)
         editor = null
         showBubble()
-        injector?.play(text)
+        injector?.play(prefs.getString("atual", "")!!)
     }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
 
     override fun onDestroy() {
         bubble?.let { windows.removeView(it) }
         editor?.let { windows.removeView(it) }
         if (Shizuku.pingBinder()) Shizuku.unbindUserService(args, connection, true)
         super.onDestroy()
+    }
+
+    private companion object {
+        val PANEL = Color.argb(240, 18, 14, 30)
+        val ACCENT = Color.rgb(150, 90, 255)
     }
 }
