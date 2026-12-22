@@ -1,0 +1,12 @@
+MEU MAPEADOR - etapa 1
+
+1. No PC, instale o Android Studio. Extraia o zip e use "Open" na pasta MeuMapeador.
+2. Espere o Gradle sincronizar (precisa de internet).
+3. No celular (Android 8 ou mais novo), ative as Opções do desenvolvedor e a Depuração USB.
+4. Instale o app Shizuku e inicie o serviço seguindo as instruções dele
+   (depuração sem fio no Android 11+, ou ADB pelo PC).
+5. Ligue o celular no PC e clique em Run no Android Studio.
+6. No app: Conectar Shizuku > permitir > Testar.
+   Se funcionar, o contador do ALVO sobe sozinho.
+
+Em alguns aparelhos (ex.: Xiaomi) é preciso ativar também "Depuração USB (configurações de segurança)".
