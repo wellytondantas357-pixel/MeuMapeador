@@ -1,102 +1,67 @@
 package com.exemplo.mapeador
 
+import android.Manifest
 import android.app.Activity
-import android.content.ComponentName
-import android.content.ServiceConnection
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.os.IBinder
+import android.provider.Settings
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import rikka.shizuku.Shizuku
-import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
 
-    private var injector: IInjector? = null
-    private var toques = 0
     private lateinit var status: TextView
 
-    private val args by lazy {
-        Shizuku.UserServiceArgs(ComponentName(packageName, InjectorService::class.java.name))
-            .daemon(false)
-            .processNameSuffix("injector")
-            .version(1)
-    }
-
-    private val connection = object : ServiceConnection {
-        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            injector = IInjector.Stub.asInterface(binder)
-            status.text = "Conectado. Toque em Testar."
-        }
-
-        override fun onServiceDisconnected(name: ComponentName) {
-            injector = null
-            status.text = "Desconectado."
-        }
-    }
-
     private val permissionListener = Shizuku.OnRequestPermissionResultListener { _, result ->
-        if (result == PackageManager.PERMISSION_GRANTED) bind() else status.text = "Permissão negada."
+        status.text = if (result == PackageManager.PERMISSION_GRANTED)
+            "Shizuku liberado. Toque em Iniciar." else "Permissão negada."
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        status = TextView(this).apply { textSize = 18f; text = "Não conectado." }
-        val alvo = Button(this).apply {
-            text = "ALVO: 0"
-            setOnClickListener { toques++; text = "ALVO: $toques" }
+        status = TextView(this).apply {
+            textSize = 18f
+            text = "Botão ▶ abre o editor. Segure-o para fechar.\n" +
+                "No editor: toque numa tecla e aperte no teclado; arraste para mover; segure para apagar."
         }
-        val conectar = Button(this).apply {
-            text = "Conectar Shizuku"
-            setOnClickListener { connect() }
-        }
-        val testar = Button(this).apply {
-            text = "Testar (toca no alvo em 2 s)"
-            setOnClickListener { test(alvo) }
+        val iniciar = Button(this).apply {
+            text = "Iniciar"
+            setOnClickListener { start() }
         }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 96, 48, 48)
             addView(status)
-            addView(conectar)
-            addView(testar)
-            addView(alvo, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 400))
+            addView(iniciar)
         })
         Shizuku.addRequestPermissionResultListener(permissionListener)
-    }
-
-    private fun connect() {
-        when {
-            !Shizuku.pingBinder() -> status.text = "Abra o app Shizuku e inicie o serviço."
-            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED -> bind()
-            else -> Shizuku.requestPermission(1)
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
         }
     }
 
-    private fun bind() {
-        status.text = "Conectando..."
-        Shizuku.bindUserService(args, connection)
-    }
-
-    private fun test(alvo: Button) {
-        val service = injector ?: run { status.text = "Conecte primeiro."; return }
-        alvo.postDelayed({
-            val pos = IntArray(2)
-            alvo.getLocationOnScreen(pos)
-            val x = pos[0] + alvo.width / 2f
-            val y = pos[1] + alvo.height / 2f
-            thread {
-                val result = runCatching { service.tap(x, y) }
-                runOnUiThread { status.text = "Resultado: ${result.getOrElse { it.message }}" }
+    private fun start() {
+        when {
+            !Shizuku.pingBinder() -> status.text = "Abra o app Shizuku e inicie o serviço."
+            Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED ->
+                Shizuku.requestPermission(1)
+            !Settings.canDrawOverlays(this) -> startActivity(
+                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
+            )
+            else -> {
+                startForegroundService(Intent(this, OverlayService::class.java))
+                status.text = "Pronto. Abra o jogo e toque no botão ▶."
             }
-        }, 2000)
+        }
     }
 
     override fun onDestroy() {
         Shizuku.removeRequestPermissionResultListener(permissionListener)
-        if (injector != null) Shizuku.unbindUserService(args, connection, true)
         super.onDestroy()
     }
 }
