@@ -49,6 +49,22 @@ class OverlayService : Service() {
     private var menu: LinearLayout? = null
     private var vision: Vision? = null
 
+    private var game = "" // cada jogo tem o próprio mapa
+    private val mapKey get() = if (game.isEmpty()) "atual" else "atual_$game"
+
+    private fun savedMap() = prefs.getString(mapKey, null) ?: prefs.getString("atual", "")!!
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val next = intent?.getStringExtra("jogo") ?: return START_NOT_STICKY
+        if (editor != null) {
+            toast("Feche o editor para trocar de jogo")
+        } else {
+            game = next
+            injector?.play(savedMap())
+        }
+        return START_NOT_STICKY
+    }
+
     private val prefs by lazy { getSharedPreferences("mapa", MODE_PRIVATE) }
     private val dp by lazy { resources.displayMetrics.density }
 
@@ -75,7 +91,10 @@ class OverlayService : Service() {
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            injector = IInjector.Stub.asInterface(binder).also { it.setListener(keyListener) }
+            injector = IInjector.Stub.asInterface(binder).also {
+                it.setListener(keyListener)
+                it.play(savedMap())
+            }
             showBubble()
         }
 
@@ -171,7 +190,7 @@ class OverlayService : Service() {
     private fun showBubble() {
         if (bubble != null) return
         val size = (48 * dp).toInt()
-        val view = label("▶", Color.argb(170, 98, 0, 238))
+        val view = label("▶", Color.argb(190, 123, 47, 247))
         val p = params(size, size).apply { x = 0; y = (80 * dp).toInt() }
         drag(view,
             onMove = { dx, dy ->
@@ -263,11 +282,11 @@ class OverlayService : Service() {
         action("☰ BACKUP") {
             openMenu(root, listOf(
                 "Guardar cópia" to {
-                    prefs.edit().putString("backup", collect(root).serialize()).apply()
+                    prefs.edit().putString("backup_$game", collect(root).serialize()).apply()
                     toast("Cópia guardada")
                 },
                 "Restaurar cópia" to {
-                    val copy = prefs.getString("backup", null)
+                    val copy = prefs.getString("backup_$game", null)
                     if (copy == null) toast("Nenhuma cópia guardada")
                     else load(root, Mapping.parse(copy))
                 }
@@ -277,7 +296,7 @@ class OverlayService : Service() {
 
         windows.addView(root, params(-1, -1))
         editor = root
-        root.post { load(root, Mapping.parse(prefs.getString("atual", "")!!)) }
+        root.post { load(root, Mapping.parse(savedMap())) }
     }
 
     /** Desenha um mapa no editor, substituindo o que estiver lá. */
@@ -328,12 +347,14 @@ class OverlayService : Service() {
                 gravity = Gravity.CENTER
                 background = box(PANEL, ACCENT, 6)
             }
-            fun show() { value.text = "$name ${"%.2f".format(get())}" }
-            fun arrow(text: String, top: Int, step: Float) {
+            // mostrado em passos inteiros: 10 equivale a 1,0 de multiplicador
+            fun level() = Math.round(get() * 10)
+            fun show() { value.text = "$name ${level()}" }
+            fun arrow(text: String, top: Int, step: Int) {
                 val button = chip(text) {}
                 button.setPadding(0, 0, 0, 0)
-                fun change(amount: Float) {
-                    set((Math.round((get() + amount) * 100) / 100f).coerceIn(0.05f, 20f))
+                fun change(amount: Int) {
+                    set((level() + amount).coerceIn(1, 200) / 10f)
                     show()
                 }
                 button.setOnClickListener { change(step) }
@@ -341,9 +362,9 @@ class OverlayService : Service() {
                 at(button, left, top, 84, 36)
             }
             show()
-            arrow("︿", 42, 0.05f)
+            arrow("︿", 42, 1)
             at(value, left, 82, 84, 36)
-            arrow("﹀", 122, -0.05f)
+            arrow("﹀", 122, -1)
         }
         side(0, "X", { state.sensX }, { state.sensX = it })
         side(172, "Y", { state.sensY }, { state.sensY = it })
@@ -366,7 +387,7 @@ class OverlayService : Service() {
         }
         at(gear, 136, 0, 36, 36)
 
-        val center = label("VISÃO", Color.argb(235, 30, 22, 48)).apply { textSize = 15f }
+        val center = label("VISÃO", Color.argb(235, 76, 29, 149)).apply { textSize = 15f }
         at(center, 88, 60, 80, 80)
 
         root.addView(area, 0, FrameLayout.LayoutParams(range * 2, range * 2))
@@ -387,12 +408,12 @@ class OverlayService : Service() {
     }
 
     private fun addKey(root: FrameLayout, code: Int, x: Float, y: Float) {
-        val view = label(Mapping.name(code), Color.argb(215, 30, 22, 48))
+        val view = label(Mapping.name(code), Color.argb(215, 109, 40, 217))
         place(root, view, Item(code, false), px(52), x, y)
     }
 
     private fun addStick(root: FrameLayout, x: Float, y: Float) {
-        val view = label("W\nA  S  D", Color.argb(170, 30, 22, 48))
+        val view = label("W\nA  S  D", Color.argb(170, 91, 33, 182))
         place(root, view, Item(0, true), px(140), x, y)
     }
 
@@ -438,13 +459,13 @@ class OverlayService : Service() {
     }
 
     private fun closeEditor(root: FrameLayout, save: Boolean) {
-        if (save) prefs.edit().putString("atual", collect(root).serialize()).apply()
+        if (save) prefs.edit().putString(mapKey, collect(root).serialize()).apply()
         removeVision(root)
         menu = null
         windows.removeView(root)
         editor = null
         showBubble()
-        injector?.play(prefs.getString("atual", "")!!)
+        injector?.play(savedMap())
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
